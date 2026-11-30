@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         我的花园世界 - 多点自动点击
 // @namespace    local.garden.clicker
-// @version      1.3.4
+// @version      1.3.6
 // @updateURL    https://raw.githubusercontent.com/connjossy608/script/main/garden-auto-click.user.js
 // @downloadURL  https://raw.githubusercontent.com/connjossy608/script/main/garden-auto-click.user.js
 // @description  多点顺序点击；坐标仅本次页面有效；支持延迟开始、限时运行与单按钮收起。
@@ -13,64 +13,31 @@
 // ==/UserScript==
 (() => {
   'use strict';
-  const CHANNEL = 'garden-click-bridge-v1';
   const GAME_ORIGIN = 'https://www.wanyiwan.top';
   const GAME_PATH = '/game/xjskp';
-  const isGame = location.origin === GAME_ORIGIN && location.pathname === GAME_PATH;
-  // 游戏画布位于同源 /gameIframe 子页面，只在那里安装点击桥接，不显示第二个面板。
-  if (window === window.top && !isGame) return;
-  if (window !== window.top) {
-    let hostedByGame = false;
-    try {
-      hostedByGame = window.top.location.origin === GAME_ORIGIN &&
-        window.top.location.pathname === GAME_PATH;
-    } catch { return; }
-    if (!hostedByGame || location.origin !== GAME_ORIGIN || location.pathname !== '/gameIframe') return;
-  }
-  /** 将归一化坐标传入子页面，并等待回执。 */
-  function forwardClick(frame, x, y, mode) {
-    return new Promise((resolve, reject) => {
-      const id = crypto.randomUUID();
-      const destination = frame.contentWindow;
-      const listener = e => {
-        const data = e.data;
-        if (e.source !== destination || !data || data.channel !== CHANNEL || data.id !== id || data.type !== 'result') return;
-        clearTimeout(timer); window.removeEventListener('message', listener);
-        data.error ? reject(Error(data.error)) : resolve();
-      };
-      const timer = setTimeout(() => {
-        window.removeEventListener('message', listener);
-        reject(Error('iframe 未响应：保存新版脚本后刷新整个游戏页面，并确认油猴允许在游戏子页面运行'));
-      }, 3000);
-      window.addEventListener('message', listener);
-      destination.postMessage({ channel:CHANNEL, type:'click', id, x, y, mode }, '*');
-    });
-  }
-  /** 将视口坐标换算到 iframe 内容区域；由调用方等待回执。 */
-  function clickFrame(frame, x, y, mode) {
-    const r=frame.getBoundingClientRect();
-    const sx=r.width/frame.offsetWidth, sy=r.height/frame.offsetHeight;
-    const rx=(x-r.left-frame.clientLeft*sx)/(frame.clientWidth*sx);
-    const ry=(y-r.top-frame.clientTop*sy)/(frame.clientHeight*sy);
-    return forwardClick(frame,rx,ry,mode);
-  }
-  if (window !== window.top) {
-    window.addEventListener('message', async e => {
-      const d=e.data;
-      if (e.origin!==GAME_ORIGIN || e.source!==window.parent || !d || d.channel!==CHANNEL || d.type!=='click' || typeof d.id!=='string') return;
-      if (!['pointer','mouse','touch'].includes(d.mode)) return;
-      const result = {channel:CHANNEL,type:'result',id:d.id,error:null};
-      try {
-        const x=d.x*innerWidth, y=d.y*innerHeight;
-        if (!Number.isFinite(x) || !Number.isFinite(y) || x<0 || y<0 || x>=innerWidth || y>=innerHeight) throw Error('iframe 内坐标超出可见区域');
-        const target=document.elementFromPoint(x,y);
-        if (!target) throw Error('iframe 内没有找到点击目标');
-        if (target.tagName==='IFRAME') await clickFrame(target,x,y,d.mode);
-        else dispatchAt(target,x,y,d.mode);
-      } catch(err) { result.error=err.message; }
-      e.source.postMessage(result,e.origin==='null'?'*':e.origin);
-    });
-    return;
+  const GAME_FRAME_PATHS = new Set(['/web/', '/', '/gameIframe']);
+  if (window !== window.top || location.origin !== GAME_ORIGIN || location.pathname !== GAME_PATH) return;
+
+  // 游戏画布位于同源框架中，逐层换算坐标，直接在目标文档派发事件。
+  function getFrameTarget(frame, x, y) {
+    const childDocument = frame.contentDocument;
+    const childWindow = childDocument?.defaultView;
+    if (!childWindow || childWindow.location.origin !== GAME_ORIGIN ||
+        !GAME_FRAME_PATHS.has(childWindow.location.pathname)) {
+      throw Error('坐标未命中已加载的游戏框架，请等待游戏加载或重新取点');
+    }
+    const rect = frame.getBoundingClientRect();
+    const scaleX = rect.width / frame.offsetWidth;
+    const scaleY = rect.height / frame.offsetHeight;
+    const childX = ((x - rect.left) / scaleX - frame.clientLeft) * childWindow.innerWidth / frame.clientWidth;
+    const childY = ((y - rect.top) / scaleY - frame.clientTop) * childWindow.innerHeight / frame.clientHeight;
+    if (!Number.isFinite(childX) || !Number.isFinite(childY) || childX < 0 || childY < 0 ||
+        childX >= childWindow.innerWidth || childY >= childWindow.innerHeight) {
+      throw Error('游戏框架内的坐标已超出可见区域，请重新取点');
+    }
+    const target = childDocument.elementFromPoint(childX, childY);
+    if (!target) throw Error('游戏框架内没有找到点击目标，请重新取点');
+    return { x: childX, y: childY, target };
   }
   const KEY = 'garden-clicker-v1';
   const MODE = 'pointer';
@@ -111,7 +78,7 @@
     <label>运行时长 <input id="duration" type="number" min="0" step="1"> 秒</label>
     <p class="hint">延迟 0 秒立即开始；时长 0 秒持续循环。时长从正式点击开始计时，每点等待与轮间隔均计入时长。</p>
     <div class="bar"><button id="start" class="go">开始</button><button id="stop" class="stop">停止</button><button id="preview">预览坐标</button><button id="clear">清空</button></div>
-    <p id="status">未运行。请重新取点；坐标不会保存。</p><p class="hint">Esc 停止 / 取消取点；Alt+S 开始或停止。等待和运行时仅显示停止按钮，切到后台自动停止。拖动标题可移动面板。</p>
+    <p id="status">未运行。请重新取点；坐标不会保存。</p><p class="hint">Esc 停止 / 取消取点；Alt+S 开始或停止。等待和运行时仅显示停止按钮，切到后台继续运行，实际间隔由浏览器决定。拖动标题可移动面板。</p>
   </main><button id="compactAction" hidden>展开</button></section>`;
   const $ = id => root.getElementById(id);
   const save = () => {
@@ -240,26 +207,25 @@
     return {x,y,target};
   }
   async function clickAt(p) {
-    const {x,y,target}=resolve(p);
-    if (target.tagName==='IFRAME') {
-      // 必须等待 iframe 完成事件派发后，才能开始此点的等待计时。
-      await clickFrame(target,x,y,MODE);
-      return;
+    let hit = resolve(p);
+    while (hit.target.tagName === 'IFRAME') {
+      hit = getFrameTarget(hit.target, hit.x, hit.y);
     }
-    dispatchAt(target,x,y,MODE);
+    dispatchAt(hit.target, hit.x, hit.y, MODE);
   }
   function dispatchAt(target,x,y,mode) {
     // 油猴隔离环境的 window 可能是代理，省略可选 view，避免 Window 类型转换失败。
-    const init={bubbles:true,cancelable:true,composed:true,clientX:x,clientY:y,screenX:screenX+x,screenY:screenY+y,button:0,detail:1};
+    const view = target.ownerDocument.defaultView;
+    const init={bubbles:true,cancelable:true,composed:true,clientX:x,clientY:y,screenX:view.screenX+x,screenY:view.screenY+y,button:0,detail:1};
     if (mode === 'touch') {
-      if (typeof Touch !== 'function' || typeof TouchEvent !== 'function') throw Error('浏览器不支持模拟 Touch，请改用 Pointer 或 Mouse');
-      const touch=new Touch({identifier:1,target,clientX:x,clientY:y,pageX:x+scrollX,pageY:y+scrollY,radiusX:1,radiusY:1,force:1});
-      target.dispatchEvent(new TouchEvent('touchstart',{...init,touches:[touch],targetTouches:[touch],changedTouches:[touch]}));
-      target.dispatchEvent(new TouchEvent('touchend',{...init,touches:[],targetTouches:[],changedTouches:[touch]}));
+      if (typeof view.Touch !== 'function' || typeof view.TouchEvent !== 'function') throw Error('浏览器不支持模拟 Touch，请改用 Pointer 或 Mouse');
+      const touch=new view.Touch({identifier:1,target,clientX:x,clientY:y,pageX:x+view.scrollX,pageY:y+view.scrollY,radiusX:1,radiusY:1,force:1});
+      target.dispatchEvent(new view.TouchEvent('touchstart',{...init,touches:[touch],targetTouches:[touch],changedTouches:[touch]}));
+      target.dispatchEvent(new view.TouchEvent('touchend',{...init,touches:[],targetTouches:[],changedTouches:[touch]}));
       return;
     }
-    const mouse=(type,buttons=0)=>target.dispatchEvent(new MouseEvent(type,{...init,buttons}));
-    const pointer=(type,buttons=0)=>target.dispatchEvent(new PointerEvent(type,{...init,buttons,pointerId:1,pointerType:'mouse',isPrimary:true,pressure:buttons?0.5:0}));
+    const mouse=(type,buttons=0)=>target.dispatchEvent(new view.MouseEvent(type,{...init,buttons}));
+    const pointer=(type,buttons=0)=>target.dispatchEvent(new view.PointerEvent(type,{...init,buttons,pointerId:1,pointerType:'mouse',isPrimary:true,pressure:buttons?0.5:0}));
     if(mode==='pointer') pointer('pointermove'); mouse('mousemove');
     if(mode==='pointer') pointer('pointerdown',1); mouse('mousedown',1);
     if(mode==='pointer') pointer('pointerup'); mouse('mouseup'); mouse('click');
@@ -289,7 +255,6 @@
   }
   function active(token) {
     if(!running || token!==generation) return false;
-    if(document.hidden) { stop('页面进入后台，已停止'); return false; }
     if(Date.now()>=runDeadline) { stop('已达到指定运行时长，已停止'); return false; }
     return true;
   }
@@ -375,7 +340,7 @@
     if(e.key==='Escape'){if(cleanupPick) cleanupPick();stop();}
     if(e.altKey && e.code==='KeyS' && !e.repeat){e.preventDefault();running?stop():start();}
   },true);
-  document.addEventListener('visibilitychange',()=>{if(document.hidden && running) stop('页面进入后台，已停止');});
+  window.addEventListener('pagehide',()=>{if(running) stop('离开游戏页面，已停止');});
   window.addEventListener('resize',layout);
   render(); layout();
 })();
