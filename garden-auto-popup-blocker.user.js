@@ -1,5 +1,5 @@
 // ==UserScript==
-// @name         我的花园世界 - 自动推广弹窗屏蔽
+// @name         自动推广弹窗屏蔽
 // @namespace    local.garden.popup-blocker
 // @version      1.0.5
 // @updateURL    https://raw.githubusercontent.com/connjossy608/script/main/garden-auto-popup-blocker.user.js
@@ -23,7 +23,7 @@
   const isNativeGameFrame = NATIVE_GAME_PATH.test(pathname);
   if (pathname.startsWith('/render/') && !isNativeGameFrame) return;
 
-  // 游戏容器也服务其他游戏，通过外层地址确认这是《我的花园世界》。
+  // 游戏容器也服务其他游戏，通过外层地址确认。
   if (isNativeGameFrame || pathname === '/' || pathname.startsWith('/web/')) {
     if (window.top === window) return;
 
