@@ -1,5 +1,5 @@
 // ==UserScript==
-// @name         我的花园世界 - 多点自动点击
+// @name         多点自动点击
 // @namespace    local.garden.clicker
 // @version      1.3.6
 // @updateURL    https://raw.githubusercontent.com/connjossy608/script/main/garden-auto-click.user.js
