@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         自动推广弹窗屏蔽
 // @namespace    local.garden.popup-blocker
-// @version      1.0.5
+// @version      1.0.7
 // @updateURL    https://raw.githubusercontent.com/connjossy608/script/main/garden-auto-popup-blocker.user.js
 // @downloadURL  https://raw.githubusercontent.com/connjossy608/script/main/garden-auto-popup-blocker.user.js
 // @description  根据已分析的 game.js，阻止首页活动公告、每日卡包、首充及礼包促销自动弹出。
@@ -40,12 +40,14 @@
   if (Object.prototype.hasOwnProperty.call(window, STATE_KEY)) return;
 
   const state = {
-    version: '1.0.5',
+    version: '1.0.7',
     status: '等待游戏代码加载',
     patchedMethods: [],
     skippedMethods: [],
     compileCount: 0,
     runtimePatched: false,
+    giftQueuePatched: false,
+    blockedGiftPopups: 0,
     error: null
   };
   Object.defineProperty(window, STATE_KEY, {
@@ -53,8 +55,7 @@
     configurable: true
   });
 
-  // 只处理上传版本中 PHomeUI 的自动推广入口。
-  // 不接管通用弹窗队列，不修改存储、每日重置、购买或奖励逻辑。
+  // 首页中已确认的自动推广入口。
   const METHODS = [
     '_checkActNotice',
     '_checkActIPNotice',
@@ -79,47 +80,85 @@
   const log = console.info.bind(console);
   const warn = console.warn.bind(console);
 
-  function patchEmbeddedGame() {
-    const gameWindow = document.getElementById('paladinx')?.contentWindow;
-    if (!gameWindow) return false;
+  const queueWrappers = new WeakSet();
+  const suppressAutoPromotion = () => false;
 
-    let home;
-    try {
-      if (gameWindow.location.origin !== location.origin ||
-          !NATIVE_GAME_PATH.test(gameWindow.location.pathname)) return false;
-      home = gameWindow.G?.PHomeUI?.prototype;
-    } catch {
-      return false;
+  function patchGiftQueue(manager) {
+    const original = manager?.pushDlg;
+    if (typeof original !== 'function') return false;
+    if (queueWrappers.has(original)) return true;
+
+    function pushDlg(dialog, ...args) {
+      // 登录时的鲜花礼包带有「今日不再提示」标记。
+      if (dialog?.type === 'ActHotSalePopDlg' && dialog.dlgData?.showNoAgain === true) {
+        state.blockedGiftPopups++;
+        return;
+      }
+      return Reflect.apply(original, this, [dialog, ...args]);
     }
-    if (typeof home?._checkShowHotSaleOnLogin !== 'function') return false;
+    if (!Reflect.set(manager, 'pushDlg', pushDlg) || manager.pushDlg !== pushDlg) return false;
+    queueWrappers.add(pushDlg);
+    return true;
+  }
 
+  function patchHomeMethods(home) {
     const matched = [];
     const skipped = [];
     for (const name of METHODS) {
-      const method = Object.getOwnPropertyDescriptor(home, name);
+      const method = home && Object.getOwnPropertyDescriptor(home, name);
       if (typeof method?.value !== 'function' || !method.writable) {
         skipped.push(name);
         continue;
       }
-      home[name] = function suppressAutoPromotion() { return false; };
+      if (method.value !== suppressAutoPromotion) home[name] = suppressAutoPromotion;
       matched.push(name);
     }
-    if (!matched.includes('_checkShowHotSaleOnLogin')) return false;
-
-    state.runtimePatched = true;
-    state.status = '已接入 PaladinX 登录推广入口';
-    state.patchedMethods = matched;
-    state.skippedMethods = skipped;
-    log(`[花园弹窗屏蔽] 已接入游戏框架，屏蔽 ${matched.length} 个自动推广入口。`);
-    return true;
+    return { matched, skipped };
   }
 
-  // PaladinX 从 about:blank 创建，容器在首页类就绪后接入它。
-  if (pathname === '/web/' && !patchEmbeddedGame()) {
-    const deadline = Date.now() + 120000;
-    const frameWatcher = setInterval(() => {
-      if (patchEmbeddedGame() || Date.now() >= deadline) clearInterval(frameWatcher);
-    }, 50);
+  function findGameWindow() {
+    if (pathname === '/web/') return document.getElementById('paladinx')?.contentWindow;
+
+    // 部分账号从外层直接打开 /gameIframe，游戏逻辑就在该框架中。
+    for (const frame of document.querySelectorAll('iframe')) {
+      const child = frame.contentWindow;
+      try {
+        if (child?.location.origin === location.origin && child.location.pathname === '/gameIframe') return child;
+      } catch {
+        // 外层页面也包含其它来源的统计框架。
+      }
+    }
+    return null;
+  }
+
+  function patchEmbeddedGame() {
+    try {
+      const gameWindow = findGameWindow();
+      const game = gameWindow?.location.origin === location.origin ? gameWindow.G : null;
+      const queuePatched = patchGiftQueue(game?.popUpMgr);
+      const { matched, skipped } = patchHomeMethods(game?.PHomeUI?.prototype);
+      const patched = queuePatched || matched.length > 0;
+      if (patched && (!state.runtimePatched || queuePatched !== state.giftQueuePatched ||
+          matched.length !== state.patchedMethods.length)) {
+        log(`[花园弹窗屏蔽] 已接入游戏框架，屏蔽 ${matched.length} 个推广入口，礼包队列：${queuePatched ? '已接入' : '等待加载'}。`);
+      }
+      state.runtimePatched = patched;
+      state.giftQueuePatched = queuePatched;
+      state.patchedMethods = matched;
+      state.skippedMethods = skipped;
+      state.status = patched ? '已接入游戏推广入口' : '等待游戏框架加载';
+    } catch {
+      // 框架正在导航时可能暂时无法访问，下次扫描再接入。
+      state.runtimePatched = false;
+      state.giftQueuePatched = false;
+      state.status = '等待游戏框架加载';
+    }
+  }
+
+  // 框架可能延迟创建、重载，或在运行中重新初始化弹窗管理器。
+  if (pathname === '/web/' || (pathname === '/game/xjskp' && window === window.top)) {
+    patchEmbeddedGame();
+    setInterval(patchEmbeddedGame, 50);
   }
 
   function patchGameSource(source) {
