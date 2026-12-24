@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         自动推广弹窗屏蔽
 // @namespace    local.garden.popup-blocker
-// @version      1.0.7
+// @version      1.0.8
 // @updateURL    https://raw.githubusercontent.com/connjossy608/script/main/garden-auto-popup-blocker.user.js
 // @downloadURL  https://raw.githubusercontent.com/connjossy608/script/main/garden-auto-popup-blocker.user.js
 // @description  根据已分析的 game.js，阻止首页活动公告、每日卡包、首充及礼包促销自动弹出。
@@ -40,7 +40,7 @@
   if (Object.prototype.hasOwnProperty.call(window, STATE_KEY)) return;
 
   const state = {
-    version: '1.0.7',
+    version: '1.0.8',
     status: '等待游戏代码加载',
     patchedMethods: [],
     skippedMethods: [],
@@ -116,17 +116,40 @@
     return { matched, skipped };
   }
 
-  function findGameWindow() {
-    if (pathname === '/web/') return document.getElementById('paladinx')?.contentWindow;
+  // 游戏窗口的运行时特征：挂有 cc.director / mo.CC.Wgt / G。不校验 URL 与 origin：
+  // 新版页面把游戏放在顶层页面里的 about:blank iframe（id="pc-game-runtime"，origin 为 "null"）。
+  function isGameWindow(win) {
+    try {
+      return !!win && !!win.cc?.director && typeof win.mo?.CC?.Wgt === 'function' && !!win.G;
+    } catch {
+      return false;
+    }
+  }
 
-    // 部分账号从外层直接打开 /gameIframe，游戏逻辑就在该框架中。
-    for (const frame of document.querySelectorAll('iframe')) {
-      const child = frame.contentWindow;
-      try {
-        if (child?.location.origin === location.origin && child.location.pathname === '/gameIframe') return child;
-      } catch {
-        // 外层页面也包含其它来源的统计框架。
+  function findGameWindow() {
+    if (isGameWindow(window)) return window;
+
+    if (pathname === '/web/') {
+      const direct = document.getElementById('paladinx')?.contentWindow;
+      if (isGameWindow(direct)) return direct;
+    }
+
+    // 广度优先扫描页面内所有可访问的框架（含 about:blank / /gameIframe / 更深层嵌套）。
+    let docs = [document];
+    for (let depth = 0; depth < 5 && docs.length; depth++) {
+      const next = [];
+      for (const doc of docs) {
+        let frames;
+        try { frames = doc.querySelectorAll('iframe'); } catch { continue; }
+        for (const frame of frames) {
+          let child = null;
+          try { child = frame.contentWindow; } catch { continue; }
+          if (!child) continue;
+          if (isGameWindow(child)) return child;
+          try { if (child.document) next.push(child.document); } catch { /* 跨域框架跳过 */ }
+        }
       }
+      docs = next;
     }
     return null;
   }
@@ -134,7 +157,7 @@
   function patchEmbeddedGame() {
     try {
       const gameWindow = findGameWindow();
-      const game = gameWindow?.location.origin === location.origin ? gameWindow.G : null;
+      const game = gameWindow ? gameWindow.G : null;
       const queuePatched = patchGiftQueue(game?.popUpMgr);
       const { matched, skipped } = patchHomeMethods(game?.PHomeUI?.prototype);
       const patched = queuePatched || matched.length > 0;
@@ -156,7 +179,8 @@
   }
 
   // 框架可能延迟创建、重载，或在运行中重新初始化弹窗管理器。
-  if (pathname === '/web/' || (pathname === '/game/xjskp' && window === window.top)) {
+  if (pathname === '/web/' || pathname === '/gameIframe' ||
+      (pathname.startsWith('/game/xjskp') && window === window.top)) {
     patchEmbeddedGame();
     setInterval(patchEmbeddedGame, 50);
   }
